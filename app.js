@@ -120,11 +120,19 @@ async function hunt(step) {
 // ---- or ask the desk itself, over Bluetooth: it says where it is, on any WiFi (desk-bluetooth) ----
 const BT_SERVICE = "d35c0001-5e5a-4d3e-9b1f-6c0de5c0de01", BT_WHERE = "d35c0002-5e5a-4d3e-9b1f-6c0de5c0de01";
 const BT_SESSION = "d35c0006-5e5a-4d3e-9b1f-6c0de5c0de01";
+// a step of the Bluetooth link that gets no answer in time fails with its name, instead of waiting for ever (Gab,
+// 4 Dec 2026: the Remote stayed on "connecting to symbios" while the desk showed the phone connected; "We need a time
+// limit for that, so they won't, like, when there's an error that is not showing it")
+const within = (promise, ms, step) => Promise.race([promise, new Promise((_, no) =>
+  setTimeout(() => no(Object.assign(new Error(step + ": no answer after " + ms / 1000 + " s"), { step })), ms))]);
 // once this phone owns a desk, what it writes over Bluetooth is sealed in a session opened on connecting (the desk's
-// SECURE-LINK.md, step 4); a desk with no owner yet (or an older one, with no session value) takes it plain, as before
+// SECURE-LINK.md, step 4); a phone that owns no desk writes plain, which only a desk with no owner yet takes. A session
+// that can't be opened is an error the screen says: until 4 Dec it fell back to plain writes, which an owned desk
+// refuses ("BT steer refused: no such session"), and the Remote showed "Connected" while nothing moved
 async function bleSealer(service) {
   if (!await trust.owned()) return null;
-  try { return await trust.overBluetooth(await service.getCharacteristic(BT_SESSION)); } catch { return null; }
+  const value = await within(service.getCharacteristic(BT_SESSION), 10000, "finding the desk's session");
+  return within(trust.overBluetooth(value), 10000, "opening the secure session");
 }
 const bleWrite = async (value, seal, text) => value.writeValueWithoutResponse(seal ? await seal.steer(text) : new TextEncoder().encode(text));
 async function askBluetooth(step) {
@@ -1008,6 +1016,40 @@ const BT_STEER = "d35c0004-5e5a-4d3e-9b1f-6c0de5c0de01";
 // the desk picked for the trackpad stays picked while the companion runs: back on the Remote, the phone
 // joins it again by itself, with no Bluetooth list (Android drops the link when the companion is left)
 let device = null, steer = null, steerSeal = null;
+// The link to the picked desk, for the Remote and Slides alike: connected, its values found, a session opened, each
+// step in its time; one at a time, so two screens never open two sessions at once (the desk has one session value:
+// the second's answer could be read by the first). Every call opens a new session, also on a link still up: when the
+// desk's Bluetooth service restarted (an install, 4 Dec at 14:29), the radio link stays and the old session is gone,
+// and the phone, writing without answers, can't tell. Nothing is sent meanwhile (steer is null). say(text): the step.
+let linking = null;
+function bleLink(say) {
+  if (linking) return linking;
+  steer = steerSeal = null;
+  const name = device.name || "the desk";
+  linking = (async () => {
+    try {
+      say("connecting to " + name);
+      const server = await within(device.gatt.connect(), 15000, "connecting to " + name);
+      say("finding " + name + "'s trackpad (this can take 20 s)");
+      const service = await within(server.getPrimaryService(BT_SERVICE), 30000, "finding " + name + "'s trackpad");
+      const [s, slide] = await within(Promise.all([service.getCharacteristic(BT_STEER), service.getCharacteristic(BT_SLIDE)]), 10000, "finding the trackpad's values");
+      say("opening the secure session");
+      const seal = await bleSealer(service); // after the values: Android's Bluetooth takes one write or read at a time
+      steer = s; steerSeal = seal;
+      return { steer: s, slide, seal };
+    } catch (e) {
+      if (device) { // a step that hung may still be holding Android's one operation at a time; the screen says why,
+        device.ongattserverdisconnected = null; // not a "Disconnected" that would arrive just after
+        device.gatt.disconnect();
+      }
+      throw e;
+    } finally { linking = null; }
+  })();
+  return linking;
+}
+// what a failed link says: the step that failed, and what to do
+const linkFailed = e => e.name === "NotFoundError" ? "No desk picked."
+  : "Not connected: " + (e.message || e) + ". Tap Connect again; if it fails twice, turn the phone's Bluetooth off and on.";
 function steerDesk(slot) {
   const said = text("div", "m-muted", "Tap Connect and pick the desk. Its screen shows the pointer.");
   const pace = text("div", "m-muted", ""); // how many sends a second the link takes: the lag, felt
@@ -1017,31 +1059,26 @@ function steerDesk(slot) {
   const rate = setInterval(() => { pace.textContent = steer ? pad.rate() + " sends a second" : ""; }, 1000);
   const join = async () => {
     go.disabled = true;
-    said.textContent = "connecting to " + (device.name || "the desk");
     device.ongattserverdisconnected = () => { steer = null; go.disabled = false; said.textContent = "Disconnected. Tap Connect again."; }; // this screen's, not a closed one's
-    if (!steer || !device.gatt.connected) {
-      const service = await (await device.gatt.connect()).getPrimaryService(BT_SERVICE);
-      steerSeal = await bleSealer(service); // a new session on each connection
-      steer = await service.getCharacteristic(BT_STEER);
-    }
+    await bleLink(t => { said.textContent = t; }); // a new session each time, on a link still up too
     said.textContent = "Connected to " + (device.name || "the desk") + ". Drag to move, tap to click, two fingers to scroll.";
   };
-  const rejoin = () => { if (device && !document.hidden) join().catch(() => { stop(); go.disabled = false; said.textContent = "The desk did not answer. Tap Connect."; }); };
+  const rejoin = () => { if (device && !document.hidden) join().catch(e => { stop(); go.disabled = false; said.textContent = linkFailed(e); }); };
   document.addEventListener("visibilitychange", rejoin);
   teardown = () => { clearInterval(rate); document.removeEventListener("visibilitychange", rejoin); };
   const go = Object.assign(text("button", "m-btn primary", "CONNECT"), { type: "button" });
   go.onclick = async () => {
     go.disabled = true;
     try {
-      if (device) try { return await join(); } catch { // the desk picked before, if it still answers; if not, the
-        stop(); device = null; go.disabled = false;     // list on the next tap (this one may be too old by now to open it)
-        return void (said.textContent = "The desk did not answer. Tap Connect to pick it again.");
+      if (device) try { return await join(); } catch (e) { // the desk picked before, if it still answers; if not, the
+        stop(); device = null; go.disabled = false;         // list on the next tap (this one may be too old by now to open it)
+        return void (said.textContent = linkFailed(e).replace("Tap Connect again", "Tap Connect to pick it again"));
       }
       const picked = await navigator.bluetooth.requestDevice({ filters: [{ services: [BT_SERVICE] }] });
       if (picked !== device) { stop(); device = picked; }
       await join();
     } catch (e) {
-      said.textContent = e.name === "NotFoundError" ? "No desk picked." : "Bluetooth: " + e.message;
+      said.textContent = linkFailed(e);
       stop(); go.disabled = false;
     }
   };
@@ -1222,20 +1259,16 @@ function present(deck, slot) {
   // Bluetooth: the desk picked for the Remote, or picked here; the slide read once, then each change told
   const join = async pick => {
     if (pick || !device) { const d = await navigator.bluetooth.requestDevice({ filters: [{ services: [BT_SERVICE] }] }); if (d !== device) { device?.gatt.disconnect(); device = d; } }
-    said.textContent = "connecting to " + (device.name || "the desk");
-    const service = await (await device.gatt.connect()).getPrimaryService(BT_SERVICE);
-    const [s, slide] = await Promise.all([service.getCharacteristic(BT_STEER), service.getCharacteristic(BT_SLIDE)]);
-    const seal = await bleSealer(service); // after: Android's Bluetooth takes one write or read at a time
-    steer = s; steerSeal = seal;
-    slide.oncharacteristicvaluechanged = e => got(read(e.target.value));
-    await slide.startNotifications();
-    ble = { steer: s, slide, seal };
+    const it = await bleLink(t => { said.textContent = t; }); // the Remote's link, the same steps and time limits
+    it.slide.oncharacteristicvaluechanged = e => got(read(e.target.value));
+    await within(it.slide.startNotifications(), 10000, "listening to the slides");
+    ble = it;
     device.ongattserverdisconnected = () => { ble = null; steer = null; said.textContent = "Bluetooth dropped. Tap Connect, or stay on the WiFi."; draw(); };
-    got(read(await slide.readValue()));
+    got(read(await within(it.slide.readValue(), 10000, "reading the slide on show")));
     said.textContent = "";
   };
-  link.onclick = () => join(true).catch(e => { said.textContent = e.name === "NotFoundError" ? "No desk picked." : "Bluetooth: " + e.message; });
-  const rejoin = () => { if (device && !ble && !document.hidden) join(false).catch(() => {}); };
+  link.onclick = () => join(true).catch(e => { said.textContent = linkFailed(e); });
+  const rejoin = () => { if (device && !ble && !document.hidden) join(false).catch(e => { said.textContent = linkFailed(e); }); };
   document.addEventListener("visibilitychange", rejoin);
   // the WiFi, while Bluetooth isn't there: wait for the next change, as the desk's own screens do
   (async () => {
