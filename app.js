@@ -1094,8 +1094,46 @@ function trackpad(write, ready, fail, height = "52vh") {
   const pad = el("div");
   pad.style.cssText = `height:${height};margin:12px 0;border:1px solid var(--muted,#555);border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none`;
   const buttons = el("div", "m-row"), left = text("button", "m-btn", "LEFT"), right = text("button", "m-btn", "RIGHT");
-  left.style.flex = right.style.flex = "1";
-  buttons.append(left, right);
+  const snap = text("button", "m-btn", "SNAP");
+  left.style.flex = right.style.flex = snap.style.flex = "1";
+  buttons.append(left, snap, right);
+  // SNAP (Gab, 4 Dec): the pad becomes the screen in four. Draw on it: one square snaps the window last clicked to that
+  // quarter, two squares up and down to that half, a diagonal to the whole screen; the desk moves it at once, nothing
+  // dragged. Two squares side by side do nothing (not yet). SNAP lets go once a window is snapped, or on a second tap.
+  const SNAPS = ["tl", "tr", "bl", "br"];
+  const grid = el("div");
+  grid.style.cssText = "position:absolute;inset:0;display:none;grid-template:1fr 1fr/1fr 1fr;pointer-events:none";
+  const cells = SNAPS.map(() => {
+    const c = el("div");
+    c.style.cssText = "border:1px dashed var(--muted,#555)";
+    grid.append(c);
+    return c;
+  });
+  pad.style.position = "relative";
+  pad.append(grid);
+  let armed = false, drawn = [];
+  const light = () => cells.forEach((c, i) => { c.style.background = drawn.includes(i) ? "var(--hair)" : ""; });
+  const arm = on => {
+    armed = on; drawn = [];
+    snap.classList.toggle("primary", on);
+    grid.style.display = on ? "grid" : "none";
+    light();
+  };
+  snap.onclick = () => arm(!armed);
+  const cellAt = p => {
+    const r = pad.getBoundingClientRect();
+    return (p.y - r.top < r.height / 2 ? 0 : 2) + (p.x - r.left < r.width / 2 ? 0 : 1);
+  };
+  const draw = p => { const c = cellAt(p); if (drawn[drawn.length - 1] !== c) { drawn.push(c); light(); } };
+  // what was drawn: one square a quarter; first and last squares one above the other a half; opposite corners the whole
+  // screen; side by side nothing
+  const where = () => {
+    const a = drawn[0], b = drawn[drawn.length - 1];
+    if (new Set(drawn).size === 1) return "snap-" + SNAPS[a];
+    if (a === b) return null;
+    if (a % 2 === b % 2) return a % 2 ? "snap-right" : "snap-left";
+    return (a < 2) !== (b < 2) ? "snap-max" : null;
+  };
   const pump = async () => {
     if (busy || !ready()) return;
     busy = true;
@@ -1121,12 +1159,14 @@ function trackpad(write, ready, fail, height = "52vh") {
   const point = e => ({ x: e.targetTouches[0].clientX, y: e.targetTouches[0].clientY });
   pad.addEventListener("touchstart", e => {
     e.preventDefault();
+    if (armed) { if (e.targetTouches.length === 1) { drawn = []; draw(point(e)); } return; }
     if (e.targetTouches.length > 1) two = true;
     if (e.targetTouches.length === 1) { two = false; travel = 0; at = Date.now(); }
     last = point(e);
   }, { passive: false });
   pad.addEventListener("touchmove", e => {
     e.preventDefault();
+    if (armed) { draw(point(e)); return; }
     if (!last) return;
     const p = point(e), mx = p.x - last.x, my = p.y - last.y;
     last = p;
@@ -1143,6 +1183,12 @@ function trackpad(write, ready, fail, height = "52vh") {
   }, { passive: false });
   pad.addEventListener("touchend", e => {
     e.preventDefault();
+    if (armed) {
+      if (e.targetTouches.length || !drawn.length) return;
+      const key = where();
+      if (key) { press("k " + key); arm(false); } else { drawn = []; light(); }
+      return;
+    }
     if (e.targetTouches.length) { last = point(e); return; }
     if (!two && !held && travel < 10 && Date.now() - at < 250) press("c l");
     last = null;
