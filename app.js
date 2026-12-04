@@ -1013,6 +1013,7 @@ function giveWifi() {
 // click keeps its place among the moves. (Dragging a window from here: to do, see desk's TODO.md.)
 // EXPERIMENT: the desk takes this from any phone near it for now, as the WiFi.
 const BT_STEER = "d35c0004-5e5a-4d3e-9b1f-6c0de5c0de01";
+const BT_KEYBOARD = "d35c0007-5e5a-4d3e-9b1f-6c0de5c0de01"; // {"o": true} while a field on the screen has the cursor
 // the desk picked for the trackpad stays picked while the companion runs: back on the Remote, the phone
 // joins it again by itself, with no Bluetooth list (Android drops the link when the companion is left)
 let device = null, steer = null, steerSeal = null;
@@ -1035,8 +1036,10 @@ function bleLink(say) {
       const [s, slide] = await within(Promise.all([service.getCharacteristic(BT_STEER), service.getCharacteristic(BT_SLIDE)]), 10000, "finding the trackpad's values");
       say("opening the secure session");
       const seal = await bleSealer(service); // after the values: Android's Bluetooth takes one write or read at a time
+      // the keyboard's value, after the session (one operation at a time); a board from before it has none
+      const keyboard = await within(service.getCharacteristic(BT_KEYBOARD), 10000, "finding the keyboard's value").catch(() => null);
       steer = s; steerSeal = seal;
-      return { steer: s, slide, seal };
+      return { steer: s, slide, seal, keyboard };
     } catch (e) {
       if (device) { // a step that hung may still be holding Android's one operation at a time; the screen says why,
         device.ongattserverdisconnected = null; // not a "Disconnected" that would arrive just after
@@ -1055,12 +1058,18 @@ function steerDesk(slot) {
   const pace = text("div", "m-muted", ""); // how many sends a second the link takes: the lag, felt
   const stop = () => { device?.gatt.disconnect(); steer = null; };
   const pad = trackpad(t => bleWrite(steer, steerSeal, t), () => !!steer,
-    e => { said.textContent = "Bluetooth: " + e.message; stop(); go.disabled = false; });
+    e => { said.textContent = "Bluetooth: " + e.message; stop(); go.disabled = false; }, undefined, !slot);  // the keyboard on the Remote, not in Slides
   const rate = setInterval(() => { pace.textContent = steer ? pad.rate() + " sends a second" : ""; }, 1000);
   const join = async () => {
     go.disabled = true;
     device.ongattserverdisconnected = () => { steer = null; go.disabled = false; said.textContent = "Disconnected. Tap Connect again."; }; // this screen's, not a closed one's
-    await bleLink(t => { said.textContent = t; }); // a new session each time, on a link still up too
+    const it = await bleLink(t => { said.textContent = t; }); // a new session each time, on a link still up too
+    if (it.keyboard && !slot) {  // a field on the screen takes the cursor: this phone's keyboard comes up
+      const open = v => pad.keyboard(!!JSON.parse(new TextDecoder().decode(v)).o);
+      it.keyboard.oncharacteristicvaluechanged = e => open(e.target.value);
+      await within(it.keyboard.startNotifications(), 10000, "listening to the keyboard");
+      open(await it.keyboard.readValue());
+    }
     said.textContent = "Connected to " + (device.name || "the desk") + ". Drag to move, tap to click, two fingers to scroll.";
   };
   const rejoin = () => { if (device && !document.hidden) join().catch(e => { stop(); go.disabled = false; said.textContent = linkFailed(e); }); };
@@ -1087,9 +1096,56 @@ function steerDesk(slot) {
   rejoin();
 }
 
+const bytes = t => new TextEncoder().encode(t).length;
+// The phone's keyboard for the screen (Gab, 4 Dec 2026: "You need first to click on an input in order to get the
+// keyboard coming. It was as simple as that."). When a field on the desk has the cursor, the board says so and this
+// phone's own keyboard comes up; what is typed goes to that field as it is typed: "w <text>" for what was added,
+// "x backspace" for each character taken away, "x enter" for Enter. A web page can raise the keyboard only through a
+// field of its own, so the keyboard types into an unseen one (tried on a Pixel 7: it rises by itself even 6 s after a
+// touch on the pad). Autocorrect is off there, so the keyboard mostly hands over plain letters; when it rewrites a
+// word anyway, what changed is sent as Backspaces and the new letters. The field always keeps one space ahead of the
+// cursor, so a Backspace on an empty field still reaches the desk.
+function keyboard(press) {
+  const ghost = Object.assign(el("input", "m-ghost"), { autocomplete: "off", autocapitalize: "off", spellcheck: false, ariaHidden: "true", tabIndex: -1 });
+  ghost.setAttribute("autocorrect", "off");
+  const START = " ";
+  let before = START, composing = false;
+  const restart = () => { ghost.value = before = START; };
+  const send = text => {
+    let piece = "";
+    for (const c of text) {  // in pieces that fit a write, never inside a character (an accent, an emoji)
+      if (bytes(piece + c) > 100) { press("w " + piece); piece = ""; }
+      piece += c;
+    }
+    if (piece) press("w " + piece);
+  };
+  ghost.addEventListener("compositionstart", () => { composing = true; });
+  ghost.addEventListener("compositionend", () => { composing = false; });
+  ghost.addEventListener("input", () => {
+    const was = [...before], now = [...ghost.value];
+    let same = 0;
+    while (same < was.length && same < now.length && was[same] === now[same]) same++;
+    for (let i = same; i < was.length; i++) press("x backspace");
+    send(now.slice(same).join("").replace(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+/g, " "));
+    before = ghost.value;
+    if (!ghost.value || (!composing && ghost.value.length > 200)) restart();  // nothing being written: start afresh
+  });
+  ghost.addEventListener("keydown", e => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    press("x enter");
+    restart();
+  });
+  const show = open => {
+    if (open) { restart(); ghost.focus(); }
+    else ghost.blur();
+  };
+  return { ghost, show };
+}
+
 // The pad itself, for the Remote and for the Slides remote: write sends lines of text over the link,
 // ready says whether there is one, fail is told when a send fails. Answers { box, rate }.
-function trackpad(write, ready, fail, height = "52vh") {
+function trackpad(write, ready, fail, height = "52vh", typing = false) {
   let busy = false, dx = 0, dy = 0, ty = 0, lines = [], sent = 0;
   const pad = el("div");
   pad.style.cssText = `height:${height};margin:12px 0;border:1px solid var(--muted,#555);border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none`;
@@ -1139,7 +1195,9 @@ function trackpad(write, ready, fail, height = "52vh") {
     busy = true;
     try {
       while (dx || dy || Math.round(ty) || lines.length) {
-        const out = lines.splice(0);
+        // one Bluetooth write holds a few hundred bytes at most: lines go in as many as fit, the rest in the next one
+        const out = [];
+        for (let size = 0; lines.length && (!out.length || size + bytes(lines[0]) < 180);) { size += bytes(lines[0]) + 1; out.push(lines.shift()); }
         if (dx || dy) out.push(`m ${dx} ${dy}`);
         const n = Math.round(ty);
         if (n) { out.push(`t ${n}`); ty -= n; }
@@ -1227,7 +1285,9 @@ function trackpad(write, ready, fail, height = "52vh") {
   right.onclick = () => press("c r");
   const box = el("div");
   box.append(pad, buttons);
-  return { box, rate: () => { const n = sent; sent = 0; return n; } };
+  const keys = typing ? keyboard(press) : null;
+  if (keys) box.append(keys.ghost);
+  return { box, keyboard: open => keys?.show(open), rate: () => { const n = sent; sent = 0; return n; } };
 }
 
 // One deck, presented: which slide shows is the desk's (it keeps it for every screen); the phone sends
