@@ -1117,11 +1117,12 @@ function trackpad(write, ready, fail, height = "52vh") {
   // a click goes after the moves made before it
   const press = line => { if (dx || dy) { lines.push(`m ${dx} ${dy}`); dx = dy = 0; } lines.push(line); pump(); };
   let last = null, travel = 0, at = 0, two = false, rest = 0;
-  const point = e => ({ x: e.touches[0].clientX, y: e.touches[0].clientY });
+  // the pad's own fingers only (targetTouches): a thumb holding LEFT is not a second finger, so it doesn't scroll
+  const point = e => ({ x: e.targetTouches[0].clientX, y: e.targetTouches[0].clientY });
   pad.addEventListener("touchstart", e => {
     e.preventDefault();
-    if (e.touches.length > 1) two = true;
-    if (e.touches.length === 1) { two = false; travel = 0; at = Date.now(); }
+    if (e.targetTouches.length > 1) two = true;
+    if (e.targetTouches.length === 1) { two = false; travel = 0; at = Date.now(); }
     last = point(e);
   }, { passive: false });
   pad.addEventListener("touchmove", e => {
@@ -1130,7 +1131,7 @@ function trackpad(write, ready, fail, height = "52vh") {
     const p = point(e), mx = p.x - last.x, my = p.y - last.y;
     last = p;
     travel += Math.abs(mx) + Math.abs(my);
-    if (e.touches.length > 1) {
+    if (e.targetTouches.length > 1) {
       rest += my;
       const notches = Math.trunc(rest / 12); // a wheel notch every 12 pixels; the content follows the fingers
       if (notches) { wheel += notches; rest -= notches * 12; }
@@ -1142,11 +1143,29 @@ function trackpad(write, ready, fail, height = "52vh") {
   }, { passive: false });
   pad.addEventListener("touchend", e => {
     e.preventDefault();
-    if (e.touches.length) { last = point(e); return; }
-    if (!two && travel < 10 && Date.now() - at < 250) press("c l");
+    if (e.targetTouches.length) { last = point(e); return; }
+    if (!two && !held && travel < 10 && Date.now() - at < 250) press("c l");
     last = null;
   }, { passive: false });
-  left.onclick = () => press("c l");
+  // LEFT is the button itself: held, it holds the desk's left button, so moving on the pad meanwhile drags (a window by
+  // its title bar to a side or a corner snaps it, as with a mouse); a quick tap is a click. Kept down at least 50 ms:
+  // cage drops a press released at once (as "c l" on the board).
+  let held = 0;
+  const lift = () => {
+    if (!held) return;
+    const wait = Math.max(0, 50 - (Date.now() - held));
+    held = 0;
+    setTimeout(() => press("u l"), wait);
+  };
+  left.addEventListener("pointerdown", e => { e.preventDefault(); if (!held) { held = Date.now(); press("d l"); } });
+  left.addEventListener("pointerup", lift);
+  left.addEventListener("pointercancel", lift);
+  left.addEventListener("contextmenu", e => e.preventDefault()); // a long hold must not open the phone's own menu
+  left.style.touchAction = "none";
+  // leaving the Remote (another screen, the phone locked, the app closed) lets go, or the desk's button stays down
+  const away = () => { if (document.hidden) lift(); };
+  document.addEventListener("visibilitychange", away);
+  addEventListener("pagehide", lift);
   right.onclick = () => press("c r");
   const box = el("div");
   box.append(pad, buttons);
