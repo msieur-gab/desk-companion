@@ -1074,7 +1074,7 @@ function steerDesk(slot) {
   };
   const rejoin = () => { if (device && !document.hidden) join().catch(e => { stop(); go.disabled = false; said.textContent = linkFailed(e); }); };
   document.addEventListener("visibilitychange", rejoin);
-  teardown = () => { clearInterval(rate); document.removeEventListener("visibilitychange", rejoin); };
+  teardown = () => { clearInterval(rate); document.removeEventListener("visibilitychange", rejoin); pad.keyboard(false); };
   const go = Object.assign(text("button", "m-btn primary", "CONNECT"), { type: "button" });
   go.onclick = async () => {
     go.disabled = true;
@@ -1136,8 +1136,13 @@ function keyboard(press) {
     press("x enter");
     restart();
   });
+  // the keyboard lies over the pad instead of pushing the screen up (Gab, 4 Dec: "see if the keyboard can open on top of
+  // the trackpad"): Chrome's VirtualKeyboard API, on only while this keyboard is up, so the companion's other screens
+  // keep theirs as they are. The unseen field sits at the top of the screen, so nothing scrolls to show it.
+  const over = on => { if ("virtualKeyboard" in navigator) navigator.virtualKeyboard.overlaysContent = on; };
+  ghost.addEventListener("blur", () => over(false));
   const show = open => {
-    if (open) { restart(); ghost.focus(); }
+    if (open) { over(true); restart(); ghost.focus({ preventScroll: true }); }
     else ghost.blur();
   };
   return { ghost, show };
