@@ -1090,7 +1090,7 @@ function steerDesk(slot) {
 // The pad itself, for the Remote and for the Slides remote: write sends lines of text over the link,
 // ready says whether there is one, fail is told when a send fails. Answers { box, rate }.
 function trackpad(write, ready, fail, height = "52vh") {
-  let busy = false, dx = 0, dy = 0, wheel = 0, lines = [], sent = 0;
+  let busy = false, dx = 0, dy = 0, ty = 0, lines = [], sent = 0;
   const pad = el("div");
   pad.style.cssText = `height:${height};margin:12px 0;border:1px solid var(--muted,#555);border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none`;
   const buttons = el("div", "m-row"), left = text("button", "m-btn", "LEFT"), right = text("button", "m-btn", "RIGHT");
@@ -1138,11 +1138,12 @@ function trackpad(write, ready, fail, height = "52vh") {
     if (busy || !ready()) return;
     busy = true;
     try {
-      while (dx || dy || wheel || lines.length) {
+      while (dx || dy || Math.round(ty) || lines.length) {
         const out = lines.splice(0);
         if (dx || dy) out.push(`m ${dx} ${dy}`);
-        if (wheel) out.push(`s ${wheel}`);
-        dx = dy = wheel = 0;
+        const n = Math.round(ty);
+        if (n) { out.push(`t ${n}`); ty -= n; }
+        dx = dy = 0;
         await write(out.join("\n"));
         sent++;
       }
@@ -1154,13 +1155,25 @@ function trackpad(write, ready, fail, height = "52vh") {
   const SPEED = 1.15;
   // a click goes after the moves made before it
   const press = line => { if (dx || dy) { lines.push(`m ${dx} ${dy}`); dx = dy = 0; } lines.push(line); pump(); };
-  let last = null, travel = 0, at = 0, two = false, rest = 0;
+  let last = null, travel = 0, at = 0, two = false, scrolling = false;
+  // two fingers scroll through the board's touchpad ("t+", "t dy", "t-"): a wheel notch jumps 120 px under cog, a
+  // touchpad's scroll comes in small steps, so the list follows the fingers (4 Dec). Touchpad units for one pixel of the
+  // pad (a unit is about 1.8 px on the desk), the sign so the content follows the fingers.
+  const SCROLL = 1.5;
+  const endScroll = () => {
+    if (!scrolling) return;
+    scrolling = false;
+    const n = Math.round(ty);
+    ty = 0;
+    if (n) lines.push(`t ${n}`);
+    press("t-");
+  };
   // the pad's own fingers only (targetTouches): a thumb holding LEFT is not a second finger, so it doesn't scroll
   const point = e => ({ x: e.targetTouches[0].clientX, y: e.targetTouches[0].clientY });
   pad.addEventListener("touchstart", e => {
     e.preventDefault();
     if (armed) { if (e.targetTouches.length === 1) { drawn = []; draw(point(e)); } return; }
-    if (e.targetTouches.length > 1) two = true;
+    if (e.targetTouches.length > 1) { two = true; if (!scrolling) { scrolling = true; ty = 0; press("t+"); } }
     if (e.targetTouches.length === 1) { two = false; travel = 0; at = Date.now(); }
     last = point(e);
   }, { passive: false });
@@ -1172,9 +1185,7 @@ function trackpad(write, ready, fail, height = "52vh") {
     last = p;
     travel += Math.abs(mx) + Math.abs(my);
     if (e.targetTouches.length > 1) {
-      rest += my;
-      const notches = Math.trunc(rest / 12); // a wheel notch every 12 pixels; the content follows the fingers
-      if (notches) { wheel += notches; rest -= notches * 12; }
+      ty -= my * SCROLL;
     } else {
       const k = SPEED * (1 + Math.min(1.5, Math.hypot(mx, my) / 20));
       dx += Math.round(mx * k); dy += Math.round(my * k);
@@ -1189,6 +1200,7 @@ function trackpad(write, ready, fail, height = "52vh") {
       if (key) { press("k " + key); arm(false); } else { drawn = []; light(); }
       return;
     }
+    if (e.targetTouches.length < 2) endScroll();
     if (e.targetTouches.length) { last = point(e); return; }
     if (!two && !held && travel < 10 && Date.now() - at < 250) press("c l");
     last = null;
@@ -1209,9 +1221,9 @@ function trackpad(write, ready, fail, height = "52vh") {
   left.addEventListener("contextmenu", e => e.preventDefault()); // a long hold must not open the phone's own menu
   left.style.touchAction = "none";
   // leaving the Remote (another screen, the phone locked, the app closed) lets go, or the desk's button stays down
-  const away = () => { if (document.hidden) lift(); };
+  const away = () => { if (document.hidden) { lift(); endScroll(); } };
   document.addEventListener("visibilitychange", away);
-  addEventListener("pagehide", lift);
+  addEventListener("pagehide", () => { lift(); endScroll(); });
   right.onclick = () => press("c r");
   const box = el("div");
   box.append(pad, buttons);
