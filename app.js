@@ -1055,7 +1055,7 @@ function steerDesk(slot) {
   const pace = text("div", "m-muted", ""); // how many sends a second the link takes: the lag, felt
   const stop = () => { device?.gatt.disconnect(); steer = null; };
   const pad = trackpad(t => bleWrite(steer, steerSeal, t), () => !!steer,
-    e => { said.textContent = "Bluetooth: " + e.message; stop(); go.disabled = false; });
+    e => { said.textContent = "Bluetooth: " + e.message; stop(); go.disabled = false; }, undefined, !slot);  // typing on the Remote, not in Slides
   const rate = setInterval(() => { pace.textContent = steer ? pad.rate() + " sends a second" : ""; }, 1000);
   const join = async () => {
     go.disabled = true;
@@ -1087,9 +1087,46 @@ function steerDesk(slot) {
   rejoin();
 }
 
+const bytes = t => new TextEncoder().encode(t).length;
+// Typing for the screen (Gab, 4 Dec 2026): the phone's own keyboard (its accents, autocorrect and voice) in a field,
+// and the text goes to the field in focus on the desk when Send is pressed, not live ("the easiest path, even if live
+// will be better"). Beside it Enter and Backspace, real keys on the desk ("for the moment i think this should be enough
+// and we will see at use"). The text travels as "w" lines, in pieces that fit a write; one line each, so what would
+// break a line becomes a space.
+function keyboard(press) {
+  const field = Object.assign(el("input", "m-input"), { placeholder: "Type for the screen", autocomplete: "off", enterKeyHint: "send", ariaLabel: "Type for the screen" });
+  const send = Object.assign(text("button", "m-btn primary", "SEND"), { type: "button" });
+  const back = Object.assign(text("button", "m-btn", "⌫"), { type: "button", ariaLabel: "Backspace" });
+  const enter = Object.assign(text("button", "m-btn", "ENTER"), { type: "button" });
+  const go = () => {
+    const words = field.value.replace(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+/g, " ");
+    if (!words) return;
+    let piece = "";
+    for (const c of words) {  // by characters, never inside one: an accent or an emoji stays whole
+      if (bytes(piece + c) > 100) { press("w " + piece); piece = ""; }
+      piece += c;
+    }
+    press("w " + piece);
+    field.value = "";
+  };
+  send.onclick = () => { go(); field.focus(); };  // the phone's keyboard stays open for what comes next
+  field.addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); go(); } });
+  back.onclick = () => press("k backspace");
+  enter.onclick = () => press("k enter");
+  const row = el("div", "m-row"), keys = el("div", "m-row");
+  row.append(field, send);
+  back.style.flex = enter.style.flex = "1";
+  keys.append(back, enter);
+  keys.style.marginTop = "8px";
+  const box = el("div");
+  box.style.marginTop = "12px";
+  box.append(row, keys);
+  return box;
+}
+
 // The pad itself, for the Remote and for the Slides remote: write sends lines of text over the link,
 // ready says whether there is one, fail is told when a send fails. Answers { box, rate }.
-function trackpad(write, ready, fail, height = "52vh") {
+function trackpad(write, ready, fail, height = "52vh", typing = false) {
   let busy = false, dx = 0, dy = 0, ty = 0, lines = [], sent = 0;
   const pad = el("div");
   pad.style.cssText = `height:${height};margin:12px 0;border:1px solid var(--muted,#555);border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none`;
@@ -1139,7 +1176,9 @@ function trackpad(write, ready, fail, height = "52vh") {
     busy = true;
     try {
       while (dx || dy || Math.round(ty) || lines.length) {
-        const out = lines.splice(0);
+        // one Bluetooth write holds a few hundred bytes at most: lines go in as many as fit, the rest in the next one
+        const out = [];
+        for (let size = 0; lines.length && (!out.length || size + bytes(lines[0]) < 180);) { size += bytes(lines[0]) + 1; out.push(lines.shift()); }
         if (dx || dy) out.push(`m ${dx} ${dy}`);
         const n = Math.round(ty);
         if (n) { out.push(`t ${n}`); ty -= n; }
@@ -1226,6 +1265,7 @@ function trackpad(write, ready, fail, height = "52vh") {
   addEventListener("pagehide", () => { lift(); endScroll(); });
   right.onclick = () => press("c r");
   const box = el("div");
+  if (typing) box.append(keyboard(press));
   box.append(pad, buttons);
   return { box, rate: () => { const n = sent; sent = 0; return n; } };
 }
