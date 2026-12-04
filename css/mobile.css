@@ -136,7 +136,7 @@ body{
 .m-row{display:flex;gap:8px;align-items:center}
 .m-input{flex:1;font-family:var(--font);font-size:14px;color:var(--fg);
   background:var(--bg);border:1px solid var(--panel-border);border-radius:8px;padding:10px 12px}
-.m-btn{font-family:var(--font);font-size:14px;color:var(--fg);background:var(--bg);
+.m-btn{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;font-family:var(--font);font-size:14px;color:var(--fg);background:var(--bg);
   border:1px solid var(--panel-border);border-radius:8px;padding:10px 14px;cursor:pointer}
 .m-btn:active{background:var(--fg);color:var(--bg)}
 .m-list{display:flex;flex-direction:column}

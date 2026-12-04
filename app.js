@@ -1092,7 +1092,7 @@ function steerDesk(slot) {
 function trackpad(write, ready, fail, height = "52vh") {
   let busy = false, dx = 0, dy = 0, wheel = 0, lines = [], sent = 0;
   const pad = el("div");
-  pad.style.cssText = `height:${height};margin:12px 0;border:1px solid var(--muted,#555);border-radius:12px;touch-action:none`;
+  pad.style.cssText = `height:${height};margin:12px 0;border:1px solid var(--muted,#555);border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none`;
   const buttons = el("div", "m-row"), left = text("button", "m-btn", "LEFT"), right = text("button", "m-btn", "RIGHT");
   left.style.flex = right.style.flex = "1";
   buttons.append(left, right);
