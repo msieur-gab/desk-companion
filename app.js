@@ -1060,13 +1060,18 @@ function steerDesk(slot) {
   const pad = trackpad(t => bleWrite(steer, steerSeal, t), () => !!steer,
     e => { said.textContent = "Bluetooth: " + e.message; stop(); go.disabled = false; }, undefined, !slot);  // the keyboard on the Remote, not in Slides
   const rate = setInterval(() => { pace.textContent = steer ? pad.rate() + " sends a second" : ""; }, 1000);
+  // the desk's keyboard value, heard while this screen is open only: the link stays up after it, and a field taking the
+  // cursor on the screen would raise a keyboard no longer on the page (review of 13 Dec)
+  let heard = null, gone = false;
   const join = async () => {
     go.disabled = true;
     device.ongattserverdisconnected = () => { steer = null; go.disabled = false; said.textContent = "Disconnected. Tap Connect again."; }; // this screen's, not a closed one's
     const it = await bleLink(t => { said.textContent = t; }); // a new session each time, on a link still up too
+    if (gone) return; // this screen was left while the link was made
     if (it.keyboard && !slot) {  // a field on the screen takes the cursor: this phone's keyboard comes up
       const open = v => pad.keyboard(!!JSON.parse(new TextDecoder().decode(v)).o);
-      it.keyboard.oncharacteristicvaluechanged = e => open(e.target.value);
+      heard = it.keyboard;
+      heard.oncharacteristicvaluechanged = e => open(e.target.value);
       await within(it.keyboard.startNotifications(), 10000, "listening to the keyboard");
       open(await it.keyboard.readValue());
     }
@@ -1074,7 +1079,13 @@ function steerDesk(slot) {
   };
   const rejoin = () => { if (device && !document.hidden) join().catch(e => { stop(); go.disabled = false; said.textContent = linkFailed(e); }); };
   document.addEventListener("visibilitychange", rejoin);
-  teardown = () => { clearInterval(rate); document.removeEventListener("visibilitychange", rejoin); pad.keyboard(false); };
+  teardown = () => {
+    gone = true;
+    clearInterval(rate);
+    document.removeEventListener("visibilitychange", rejoin);
+    if (heard) heard.oncharacteristicvaluechanged = null;
+    pad.close();
+  };
   const go = Object.assign(text("button", "m-btn primary", "CONNECT"), { type: "button" });
   go.onclick = async () => {
     go.disabled = true;
@@ -1142,7 +1153,7 @@ function keyboard(press) {
   const over = on => { if ("virtualKeyboard" in navigator) navigator.virtualKeyboard.overlaysContent = on; };
   ghost.addEventListener("blur", () => over(false));
   const show = open => {
-    if (open) { over(true); restart(); ghost.focus({ preventScroll: true }); }
+    if (open) { if (!ghost.isConnected) return; over(true); restart(); ghost.focus({ preventScroll: true }); }
     else ghost.blur();
   };
   return { ghost, show };
@@ -1284,15 +1295,19 @@ function trackpad(write, ready, fail, height = "52vh", typing = false) {
   left.addEventListener("contextmenu", e => e.preventDefault()); // a long hold must not open the phone's own menu
   left.style.touchAction = "none";
   // leaving the Remote (another screen, the phone locked, the app closed) lets go, or the desk's button stays down
-  const away = () => { if (document.hidden) { lift(); endScroll(); } };
+  const letGo = () => { lift(); endScroll(); };
+  const away = () => { if (document.hidden) letGo(); };
   document.addEventListener("visibilitychange", away);
-  addEventListener("pagehide", () => { lift(); endScroll(); });
+  addEventListener("pagehide", letGo);
   right.onclick = () => press("c r");
   const box = el("div");
   box.append(pad, buttons);
   const keys = typing ? keyboard(press) : null;
   if (keys) box.append(keys.ghost);
-  return { box, keyboard: open => keys?.show(open), rate: () => { const n = sent; sent = 0; return n; } };
+  // the pad gone (another screen): it lets go, its keyboard goes, and its listeners go with it (review of 13 Dec: each
+  // pad opened left two behind, and going to another screen let go of nothing)
+  const close = () => { letGo(); keys?.show(false); document.removeEventListener("visibilitychange", away); removeEventListener("pagehide", letGo); };
+  return { box, close, keyboard: open => keys?.show(open), rate: () => { const n = sent; sent = 0; return n; } };
 }
 
 // One deck, presented: which slide shows is the desk's (it keeps it for every screen); the phone sends
