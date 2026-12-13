@@ -57,6 +57,7 @@ export async function joinBluetooth(ssid, password, step) {
 const BT_STEER = "d35c0004-5e5a-4d3e-9b1f-6c0de5c0de01";
 const BT_SLIDE = "d35c0005-5e5a-4d3e-9b1f-6c0de5c0de01"; // the slide on show, told at each change
 const BT_KEYBOARD = "d35c0007-5e5a-4d3e-9b1f-6c0de5c0de01"; // {"o": true} while a field on the screen has the cursor
+const BT_SOUND = "d35c0008-5e5a-4d3e-9b1f-6c0de5c0de01"; // the desk's sound, {"l": 40, "m": false}, told at each change
 // the desk picked stays picked while the companion runs (bt.device): back on the Remote, the phone joins it again by
 // itself, with no Bluetooth list (Android drops the link when the companion is left). bt.steer and bt.seal: the
 // trackpad's value and the session's seal, while the link is up
@@ -82,8 +83,9 @@ export function bleLink(say) {
       const seal = await bleSealer(service); // after the values: Android's Bluetooth takes one write or read at a time
       // the keyboard's value, after the session (one operation at a time); a board from before it has none
       const keyboard = await within(service.getCharacteristic(BT_KEYBOARD), 10000, "finding the keyboard's value").catch(() => null);
+      const sound = await within(service.getCharacteristic(BT_SOUND), 10000, "finding the sound's value").catch(() => null); // the same
       bt.steer = s; bt.seal = seal;
-      return { steer: s, slide, seal, keyboard };
+      return { steer: s, slide, seal, keyboard, sound };
     } catch (e) {
       if (device) { // a step that hung may still be holding Android's one operation at a time; the screen says why,
         device.ongattserverdisconnected = null; // not a "Disconnected" that would arrive just after

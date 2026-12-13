@@ -1,6 +1,6 @@
 // The Remote: the phone as the desk's trackpad on an HDMI screen, over Bluetooth (desk-bluetooth's "steer"). Drag moves,
-// a quick tap clicks, two fingers scroll, LEFT held drags, SNAP places the window last clicked, and the phone's keyboard
-// comes up when a field on the screen takes the cursor. A move is sent without an answer; while one is on its way the
+// a quick tap clicks, two fingers scroll, LEFT held drags, SNAP places the window last clicked, the phone's keyboard
+// comes up when a field on the screen takes the cursor, and MUTE, - and + set the desk's sound. A move is sent without an answer; while one is on its way the
 // next ones add up, so the phone sends as fast as the link takes and no faster; a click keeps its place among the moves.
 // A module (app.js lends it the shell s), as notes.js, player.js and mesh.js; its pad is lent to Slides' TRACKPAD tab
 // (pad(slot)). Out of app.js on 13 Dec 2026 (the review of the remote, desk TODO.md), moved as it was.
@@ -17,6 +17,8 @@ const STYLE = `
 .remote-snap>.lit{background:var(--hair)}
 .remote-keys>.m-btn{flex:1}
 .remote-hold{touch-action:none}
+.remote-level{min-width:4.5em;align-self:center;text-align:center}
+.remote-sound{margin-top:8px}
 /* the unseen field the phone's keyboard types into, for the field with the cursor on the screen */
 .remote-ghost{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px}
 `;
@@ -40,7 +42,8 @@ function steerDesk(slot) {
   const rate = setInterval(() => { pace.textContent = bt.steer ? pad.rate() + " sends a second" : ""; }, 1000);
   // the desk's keyboard value, heard while this screen is open only: the link stays up after it, and a field taking the
   // cursor on the screen would raise a keyboard no longer on the page (review of 13 Dec)
-  let heard = null, gone = false;
+  let heard = null, sounding = null, gone = false;
+  const sound = loudness(pad.press);
   const join = async () => {
     go.disabled = true;
     bt.device.ongattserverdisconnected = () => { bt.steer = null; go.disabled = false; said.textContent = "Disconnected. Tap Connect again."; }; // this screen's, not a closed one's
@@ -53,6 +56,13 @@ function steerDesk(slot) {
       await within(it.keyboard.startNotifications(), 10000, "listening to the keyboard");
       open(await it.keyboard.readValue());
     }
+    if (it.sound && !slot) {  // the desk's sound as it is, from the board, at each change wherever it was made
+      const now = v => sound.now(JSON.parse(new TextDecoder().decode(v)));
+      sounding = it.sound;
+      sounding.oncharacteristicvaluechanged = e => now(e.target.value);
+      await within(it.sound.startNotifications(), 10000, "listening to the sound");
+      now(await it.sound.readValue());
+    }
     said.textContent = "Connected to " + (bt.device.name || "the desk") + ". Drag to move, tap to click, two fingers to scroll.";
   };
   const rejoin = () => { if (bt.device && !document.hidden) join().catch(e => { stop(); go.disabled = false; said.textContent = linkFailed(e); }); };
@@ -62,6 +72,7 @@ function steerDesk(slot) {
     clearInterval(rate);
     document.removeEventListener("visibilitychange", rejoin);
     if (heard) heard.oncharacteristicvaluechanged = null;
+    if (sounding) sounding.oncharacteristicvaluechanged = null;
     pad.close();
   });
   const go = Object.assign(text("button", "m-btn primary", "CONNECT"), { type: "button" });
@@ -80,8 +91,32 @@ function steerDesk(slot) {
     }
   };
   if (slot) slot.replaceChildren(go, pad.box, said, pace);
-  else { const form = el("div", "m-pad"); form.append(go, pad.box, said, pace); shell.body.replaceChildren(form); }
+  else { const form = el("div", "m-pad"); form.append(go, pad.box, sound.row, said, pace); shell.body.replaceChildren(form); }
   rejoin();
+}
+
+// The desk's sound from the phone (Gab, 13 Dec 2026: "fast button for muting the sound, lowering the volume or increasing
+// the volume"): MUTE, - and + send "v mute" / "v unmute", "v -", "v +" (a step of 5 on the board; louder unmutes), in
+// the pad's queue, so they never cross a move on Android's one Bluetooth operation at a time. The level and MUTE (lit
+// while muted) show what the board says, never a guess; the row shows once the board has told it (a board from before
+// it has no sound value).
+function loudness(press) {
+  const row = Object.assign(el("div", "m-row remote-keys remote-sound"), { hidden: true });
+  const mute = text("button", "m-btn", "MUTE"), down = text("button", "m-btn", "-"), up = text("button", "m-btn", "+");
+  const level = text("span", "m-muted remote-level", "");
+  row.append(mute, down, level, up);
+  let muted = false;
+  mute.onclick = () => press(muted ? "v unmute" : "v mute");
+  down.onclick = () => press("v -");
+  up.onclick = () => press("v +");
+  const now = v => {
+    if (v.l == null) { row.hidden = true; return; } // the board can't read its sound
+    muted = !!v.m;
+    level.textContent = v.l + " %";
+    mute.classList.toggle("primary", muted);
+    row.hidden = false;
+  };
+  return { row, now };
 }
 
 const bytes = t => new TextEncoder().encode(t).length;
@@ -275,5 +310,5 @@ function trackpad(write, ready, fail, typing = false) {
   // the pad gone (another screen): it lets go, its keyboard goes, and its listeners go with it (review of 13 Dec: each
   // pad opened left two behind, and going to another screen let go of nothing)
   const close = () => { letGo(); keys?.show(false); document.removeEventListener("visibilitychange", away); removeEventListener("pagehide", letGo); };
-  return { box, close, keyboard: open => keys?.show(open), rate: () => { const n = sent; sent = 0; return n; } };
+  return { box, close, press, keyboard: open => keys?.show(open), rate: () => { const n = sent; sent = 0; return n; } };
 }
