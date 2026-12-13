@@ -1,7 +1,7 @@
 // The Remote: the phone as the desk's trackpad on an HDMI screen, over Bluetooth (desk-bluetooth's "steer"). Drag moves,
 // a quick tap clicks, two fingers scroll, LEFT held drags, SNAP places the window last clicked, the phone's keyboard
-// comes up when a field on the screen takes the cursor, MUTE, - and + set the desk's sound, and while the desk's Player has a song,
-// a card says what plays, with its bar, previous, play or pause and next. A move is sent without an answer; while one is on its way the
+// comes up when a field on the screen takes the cursor, MUTE, - and + set the desk's sound, and a card says what the desk's Player
+// plays, with its bar, previous, play or pause and next. A move is sent without an answer; while one is on its way the
 // next ones add up, so the phone sends as fast as the link takes and no faster; a click keeps its place among the moves.
 // A module (app.js lends it the shell s), as notes.js, player.js and mesh.js; its pad is lent to Slides' TRACKPAD tab
 // (pad(slot)). Out of app.js on 13 Dec 2026 (the review of the remote, desk TODO.md), moved as it was.
@@ -26,6 +26,8 @@ const STYLE = `
 .remote-seek{padding:10px 0;touch-action:none;cursor:pointer}
 .remote-seek>.m-seek i{transition:none}
 .remote-times{display:flex;justify-content:space-between;font-size:11px;font-variant-numeric:tabular-nums}
+.remote-sound .m-btn:disabled{opacity:.35}
+.remote-seek.off{opacity:.35;cursor:default}
 /* the unseen field the phone's keyboard types into, for the field with the cursor on the screen */
 .remote-ghost{position:fixed;left:0;top:0;width:1px;height:1px;opacity:0;border:0;padding:0;font-size:16px}
 `;
@@ -43,7 +45,7 @@ export function remoteApp(s) {
 function steerDesk(slot) {
   const said = text("div", "m-muted", "Tap Connect and pick the desk. Its screen shows the pointer.");
   const pace = text("div", "m-muted", ""); // how many sends a second the link takes: the lag, felt
-  const stop = () => { bt.device?.gatt.disconnect(); bt.steer = null; };
+  const stop = () => { bt.device?.gatt.disconnect(); bt.steer = null; sound.link(false); };
   const pad = trackpad(t => bleWrite(bt.steer, bt.seal, t), () => !!bt.steer,
     e => { said.textContent = "Bluetooth: " + e.message; stop(); go.disabled = false; }, !slot);  // the keyboard on the Remote, not in Slides
   const rate = setInterval(() => { pace.textContent = bt.steer ? pad.rate() + " sends a second" : ""; }, 1000);
@@ -53,7 +55,7 @@ function steerDesk(slot) {
   const sound = loudness(pad.press);  // the sound and what plays
   const join = async () => {
     go.disabled = true;
-    bt.device.ongattserverdisconnected = () => { bt.steer = null; go.disabled = false; said.textContent = "Disconnected. Tap Connect again."; }; // this screen's, not a closed one's
+    bt.device.ongattserverdisconnected = () => { bt.steer = null; sound.link(false); go.disabled = false; said.textContent = "Disconnected. Tap Connect again."; }; // this screen's, not a closed one's
     const it = await bleLink(t => { said.textContent = t; }); // a new session each time, on a link still up too
     if (gone) return; // this screen was left while the link was made
     if (it.keyboard && !slot) {  // a field on the screen takes the cursor: this phone's keyboard comes up
@@ -70,6 +72,7 @@ function steerDesk(slot) {
       await within(it.sound.startNotifications(), 10000, "listening to the sound");
       now(await it.sound.readValue());
     }
+    sound.link(true);
     said.textContent = "Connected to " + (bt.device.name || "the desk") + ". Drag to move, tap to click, two fingers to scroll.";
   };
   const rejoin = () => { if (bt.device && !document.hidden) join().catch(e => { stop(); go.disabled = false; said.textContent = linkFailed(e); }); };
@@ -110,13 +113,14 @@ function steerDesk(slot) {
 // MUTE, - and + send "v mute" / "v unmute", "v -", "v +" (a step of 5 on the board; louder unmutes); the card's buttons
 // "a prev", "a play" / "a pause", "a next", and its bar "a seek <seconds>" when the finger lifts, a tap or a drag (the time
 // under the finger meanwhile). All in the pad's queue, so they never cross a move on Android's one Bluetooth operation at a
-// time. The level, MUTE (lit while muted), the song and whether it plays show what the board says, never a guess; only the
-// bar moves on here between two words from the board, and holds where the finger left it until the board answers. The
-// card shows while the board's Player has a song; the row once the board has told its sound (a board from before it has
-// no sound value, one from before the card no song).
+// time. Always there, as on a remote (Gab, 13 Dec: "a remote control is a remote control. It should always show the same
+// things"): greyed out and doing nothing before Connect, while the board hasn't told its sound (a board from before it),
+// and the card's buttons while nothing plays. A press shows at once (play turns to pause, MUTE lights, the level moves by
+// 5) and stays so until the board says the same, a few seconds at most: then the board's word again (after Gab's test
+// on the board, 13 Dec: a press that showed only once the board answered took "3 clicks to resume").
 function loudness(press) {
-  const box = Object.assign(el("div", "remote-sound"), { hidden: true });
-  const card = Object.assign(el("div", "remote-now"), { hidden: true });
+  const box = el("div", "remote-sound");
+  const card = el("div", "remote-now");
   const title = text("div", "m-nowtitle", ""), who = text("div", "m-muted remote-who", "");
   const seek = el("div", "remote-seek"), line = el("div", "m-seek"), fill = el("i");
   const times = el("div", "m-muted remote-times"), at = text("span", "", ""), length = text("span", "", "");
@@ -127,31 +131,71 @@ function loudness(press) {
   const prev = text("button", "m-btn", "|<"), pp = text("button", "m-btn", ">"), next = text("button", "m-btn", ">|");
   keys.append(prev, pp, next);
   card.append(title, who, seek, times, keys);
-  const row = Object.assign(el("div", "m-row remote-keys"), { hidden: true });
+  const row = el("div", "m-row remote-keys");
   const mute = text("button", "m-btn", "MUTE"), down = text("button", "m-btn", "-"), up = text("button", "m-btn", "+");
   const level = text("span", "m-muted remote-level", "");
   row.append(mute, down, level, up);
   box.append(card, row);
-  let muted = false, song = null, told = 0, held = null;  // the board's song, when it told it, the place a finger holds
-  mute.onclick = () => press(muted ? "v unmute" : "v mute");
-  down.onclick = () => press("v -");
-  up.onclick = () => press("v +");
+  for (const b of [prev, pp, next, mute, down, up]) b.type = "button";
+  // the board's word (null before Connect, or from a board that doesn't tell its sound), when it came, the presses it
+  // hasn't confirmed yet ({v, until}; play's with the place where it was pressed), the place a finger holds on the bar
+  let board = null, told = 0, linked = false, held = null;
+  const want = {};
+  const song = () => board?.p || null;
+  const playing = () => want.g ? want.g.v : !!song()?.g;
+  const muted = () => want.m ? want.m.v : !!board?.m;
+  const loud = () => want.l ? want.l.v : board?.l;
+  const place = () => {
+    const s = song();
+    if (!s) return 0;
+    if (want.g) return want.g.v ? Math.min(want.g.p + (Date.now() - want.g.at) / 1000, s.d || Infinity) : want.g.p;
+    return !s.g ? s.p : Math.min(s.p + (Date.now() - told) / 1000, s.d || Infinity);
+  };
+  const hold = (k, v, ms) => { want[k] = { v, until: Date.now() + ms }; };
+  mute.onclick = () => { const m = !muted(); press(m ? "v mute" : "v unmute"); hold("m", m, 3000); paint(); };
+  const step = d => () => {
+    press(d > 0 ? "v +" : "v -");
+    hold("l", Math.max(0, Math.min(100, loud() + d)), 3000);
+    if (d > 0 && muted()) hold("m", false, 3000);  // louder unmutes, on the board too
+    paint();
+  };
+  down.onclick = step(-5);
+  up.onclick = step(5);
   prev.onclick = () => press("a prev");
   next.onclick = () => press("a next");
-  pp.onclick = () => song && press(song.g ? "a pause" : "a play");
-  const place = () => !song ? 0 : !song.g ? song.p : Math.min(song.p + (Date.now() - told) / 1000, song.d || Infinity);
-  const paint = () => {
-    if (!song) return;
-    const p = held ? held.p : place();
-    fill.style.transform = `scaleX(${song.d ? Math.min(1, p / song.d) : 0})`;
-    at.textContent = clock(p);
-    length.textContent = song.d ? clock(song.d) : "";
+  pp.onclick = () => {
+    if (!song()) return;
+    const g = !playing(), p = place();
+    press(g ? "a play" : "a pause");
+    want.g = { v: g, p, at: Date.now(), until: Date.now() + 5000 };
+    paint();
   };
-  const tick = setInterval(() => { if (held && !held.down && Date.now() > held.until) held = null; paint(); }, 500);
+  const paint = () => {
+    const s = song(), sound = linked && board?.l != null, plays = linked && !!s;
+    for (const b of [mute, down, up]) b.disabled = !sound;
+    for (const b of [prev, pp, next]) b.disabled = !plays;
+    seek.classList.toggle("off", !plays || !s?.d);
+    level.textContent = sound ? (muted() ? "Muted" : loud() + " %") : "—";
+    mute.classList.toggle("primary", sound && muted());
+    title.textContent = plays ? s.t : "Nothing playing";
+    who.textContent = plays ? s.a : "";
+    who.hidden = !who.textContent;
+    pp.textContent = plays && playing() ? "||" : ">";
+    const p = held ? held.p : place();
+    fill.style.transform = `scaleX(${plays && s.d ? Math.min(1, p / s.d) : 0})`;
+    at.textContent = clock(plays ? p : 0);
+    length.textContent = plays && s.d ? clock(s.d) : "";
+  };
+  const tick = setInterval(() => {
+    const t = Date.now();
+    if (held && !held.down && t > held.until) held = null;
+    for (const k in want) if (t > want[k].until) delete want[k];  // the board never said it: its own word shows again
+    paint();
+  }, 500);
   // the bar: a tap or a drag, the song jumping where the finger lifts
-  const under = e => { const r = seek.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (song?.d || 0); };
+  const under = e => { const r = seek.getBoundingClientRect(); return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)) * (song()?.d || 0); };
   seek.addEventListener("pointerdown", e => {
-    if (!song?.d) return;
+    if (!linked || !song()?.d) return;
     e.preventDefault();
     seek.setPointerCapture(e.pointerId);
     held = { p: under(e), down: true };
@@ -159,33 +203,35 @@ function loudness(press) {
   });
   seek.addEventListener("pointermove", e => { if (held?.down) { held.p = under(e); paint(); } });
   const lift = e => {
-    if (!held?.down || !song?.d) return void (held = null);
+    if (!held?.down || !song()?.d) return void (held = null);
     held = { p: under(e), until: Date.now() + 3000 };  // held there until the board answers, 3 s at most
     press("a seek " + held.p.toFixed(1));
+    if (want.g) want.g = { ...want.g, p: held.p, at: Date.now() };  // a pause pressed just before stays paused there
     paint();
   };
   seek.addEventListener("pointerup", lift);
   seek.addEventListener("pointercancel", () => { held = null; paint(); });
+  // the board's word: a press it now confirms (or a song changed meanwhile) lets go
   const now = v => {
-    muted = !!v.m;
-    level.textContent = v.l == null ? "" : v.l + " %";
-    mute.classList.toggle("primary", muted);
-    row.hidden = v.l == null;  // the board can't read its sound
-    // the board has gone where the finger left the bar (or to another song): the bar follows the board again
-    if (held && !held.down && (!v.p || v.p.t !== song?.t || Math.abs(v.p.p - held.p) < 2)) held = null;
-    song = v.p || null;
+    const was = song();
+    board = v;
     told = Date.now();
-    card.hidden = !song;
-    if (song) {
-      title.textContent = song.t;
-      who.textContent = song.a;
-      who.hidden = !song.a;
-      pp.textContent = song.g ? "||" : ">";
-      paint();
-    }
-    box.hidden = row.hidden && card.hidden;
+    const s = song();
+    if (want.m && !!v.m === want.m.v) delete want.m;
+    if (want.l && v.l === want.l.v) delete want.l;
+    if (want.g && (!s || s.t !== was?.t || !!s.g === want.g.v)) delete want.g;
+    // the board has gone where the finger left the bar (or to another song): the bar follows the board again
+    if (held && !held.down && (!s || s.t !== was?.t || Math.abs(s.p - held.p) < 2)) held = null;
+    paint();
   };
-  return { box, now, close: () => clearInterval(tick) };
+  // Connect made (the sound value read, when the board has one), or the link gone: all of it greyed out again
+  const link = on => {
+    linked = on;
+    if (!on) { board = null; held = null; for (const k in want) delete want[k]; }
+    paint();
+  };
+  paint();
+  return { box, now, link, close: () => clearInterval(tick) };
 }
 
 const bytes = t => new TextEncoder().encode(t).length;
