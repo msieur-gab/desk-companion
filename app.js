@@ -4,7 +4,7 @@
 // recorded here; the ones kept go to the desk's inbox, which writes their text), Monitor
 // (how the desk is doing), Notes (the desk's ~/Notes, kept here to read and write; notes.js), Player (the desk's Music, Voice
 // memos and Podcasts played on the phone, kept here for away; player.js), Mesh (the Meshtastic radio plugged into the desk:
-// its channels and direct messages, read and sent from here; mesh.js), Remote (the phone as the desk's trackpad), Slides (the phone as the clicker
+// its channels and direct messages, read and sent from here; mesh.js), Remote (the phone as the desk's trackpad; remote.js), Slides (the phone as the clicker
 // of a deck on the desk, with the notes and the next slide) and Settings (where the desk is, sync, install). The desk does the
 // work on a link; the phone only carries it there and brings the article back.
 
@@ -12,6 +12,8 @@ import * as trust from "./trust.js";
 import { notesApp, syncNotes } from "./notes.js";
 import { playerApp } from "./player.js";
 import { meshApp } from "./mesh.js";
+import { remoteApp } from "./remote.js";
+import { askBluetooth, bleLink, bleWrite, bt, joinBluetooth, linkFailed, pickDesk, within } from "./ble.js";
 import { themePicker, setTheme, current as themeNow } from "./utils/theme.js";
 setTheme(themeNow()); // the phone's bar above the page in the theme chosen (index.html set the page's before it drew)
 
@@ -35,7 +37,6 @@ const I = {
   settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/></svg>',
   share: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="6" cy="12" r="2.4"/><circle cx="17" cy="6" r="2.4"/><circle cx="17" cy="18" r="2.4"/><path d="M8.2 11l6.6-3.6M8.2 13l6.6 3.6"/></svg>',
   book: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M5 4h10a3 3 0 0 1 3 3v13H8a3 3 0 0 0-3 3z"/><path d="M18 4h1v13"/></svg>',
-  trackpad: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M12 8v8M12 8l-2 2M12 8l2 2"/></svg>',
   slides: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="3" y="4" width="18" height="12" rx="1"/><path d="M12 16v4M8 20h8M10 8l4 2-4 2z"/></svg>',
   mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21M8.5 21h7"/></svg>',
   file: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M6 3h8l4 4v14H6z"/><path d="M14 3v4h4M9 12h6M9 15h6M9 18h4"/></svg>',
@@ -117,54 +118,7 @@ async function hunt(step) {
   return null;
 }
 
-// ---- or ask the desk itself, over Bluetooth: it says where it is, on any WiFi (desk-bluetooth) ----
-const BT_SERVICE = "d35c0001-5e5a-4d3e-9b1f-6c0de5c0de01", BT_WHERE = "d35c0002-5e5a-4d3e-9b1f-6c0de5c0de01";
-const BT_SESSION = "d35c0006-5e5a-4d3e-9b1f-6c0de5c0de01";
-// a step of the Bluetooth link that gets no answer in time fails with its name, instead of waiting for ever (Gab,
-// 4 Dec 2026: the Remote stayed on "connecting to symbios" while the desk showed the phone connected; "We need a time
-// limit for that, so they won't, like, when there's an error that is not showing it")
-const within = (promise, ms, step) => Promise.race([promise, new Promise((_, no) =>
-  setTimeout(() => no(Object.assign(new Error(step + ": no answer after " + ms / 1000 + " s"), { step })), ms))]);
-// once this phone owns a desk, what it writes over Bluetooth is sealed in a session opened on connecting (the desk's
-// SECURE-LINK.md, step 4); a phone that owns no desk writes plain, which only a desk with no owner yet takes. A session
-// that can't be opened is an error the screen says: until 4 Dec it fell back to plain writes, which an owned desk
-// refuses ("BT steer refused: no such session"), and the Remote showed "Connected" while nothing moved
-async function bleSealer(service) {
-  if (!await trust.owned()) return null;
-  const value = await within(service.getCharacteristic(BT_SESSION), 10000, "finding the desk's session");
-  return within(trust.overBluetooth(value), 10000, "opening the secure session");
-}
-const bleWrite = async (value, seal, text) => value.writeValueWithoutResponse(seal ? await seal.steer(text) : new TextEncoder().encode(text));
-async function askBluetooth(step) {
-  const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [BT_SERVICE] }] });
-  step("connecting to " + (device.name || "the desk"));
-  try {
-    const server = await device.gatt.connect();
-    const value = await (await (await server.getPrimaryService(BT_SERVICE)).getCharacteristic(BT_WHERE)).readValue();
-    return JSON.parse(new TextDecoder().decode(value)); // {name, address, wifi}
-  } finally { device.gatt.disconnect(); }
-}
-
-// give the desk a WiFi over Bluetooth: it joins while the phone stays connected, then says how it went.
-// Once the desk has an owner, it takes this only from the owner's phone, sealed.
-const BT_JOIN = "d35c0003-5e5a-4d3e-9b1f-6c0de5c0de01";
-async function joinBluetooth(ssid, password, step) {
-  const device = await navigator.bluetooth.requestDevice({ filters: [{ services: [BT_SERVICE] }] });
-  step("connecting to " + (device.name || "the desk"));
-  try {
-    const service = await (await device.gatt.connect()).getPrimaryService(BT_SERVICE), join = await service.getCharacteristic(BT_JOIN);
-    const read = async () => JSON.parse(new TextDecoder().decode(await join.readValue())), seal = await bleSealer(service);
-    await join.writeValueWithResponse(seal ? await seal.join({ ssid, password }) : new TextEncoder().encode(JSON.stringify({ ssid, password })));
-    step("sent; the desk is trying “" + ssid + "”");
-    for (let s = 0; s < 180; s += 2) { // desk-wifi waits up to a minute per try, and may try twice
-      await new Promise(r => setTimeout(r, 2000));
-      const it = await read();
-      if (it.state === "done") return it; // {ssid, ip, joined, error}
-      step(`the desk is trying “${ssid}” (${s + 2} s)`);
-    }
-    throw new Error("the desk did not say how it went");
-  } finally { device.gatt.disconnect(); }
-}
+// ---- the desk over Bluetooth (where it is, a WiFi given, the Remote's and Slides' link): ble.js ----
 
 // hand the waiting links over, then bring back the articles this phone doesn't have yet
 let syncing = false, again = false;
@@ -368,15 +322,15 @@ const note = t => text("div", "m-pad m-muted", t);
 // as modules or additional self contained code to extend companion capabilities"). A module exports a function that
 // takes the shell and returns an app { name, glyph, dock, open(), fresh() }; adding one is a line here, a line in
 // sw.js (kept offline) and, if it keeps things, a store in db.js. The other apps move out one at a time, later.
-const MODULES = { notes: notesApp, player: playerApp, mesh: meshApp };
-function modules() {
+const MODULES = { notes: notesApp, player: playerApp, mesh: meshApp, remote: remoteApp };
+function modules(...ids) {
   const shell = {
     el, text, toast, row, note, body, title, inside, top: () => { back = null; },
     showing: id => open === id && !back, // open, on its first screen
     opened: id => open === id, // open, on any of its screens
     onLeave: fn => { teardown = fn; }, desk, sync, badges: () => badges(), online: () => wasOnline,
   };
-  return Object.fromEntries(Object.entries(MODULES).map(([id, make]) => [id, make(shell)]));
+  return Object.fromEntries(ids.map(id => [id, MODULES[id](shell)])); // each where it stands among the apps
 }
 
 // ---- the apps ----
@@ -549,7 +503,7 @@ const APPS = {
     },
   },
   // the modules (MODULES, below): each a file of its own, on the shell's pane, toasts, desk and sync
-  ...modules(),
+  ...modules("notes", "player", "mesh"),
   status: {
     name: "Monitor", glyph: I.status,
     open() {
@@ -669,11 +623,8 @@ const APPS = {
       this.add(it, ...(shown ? [text("div", "m-muted talk-cmd", "$ " + shown + (how ? "  · " + how : ""))] : []));
     },
   },
-  // the phone as the desk's trackpad, over Bluetooth: only where the browser has Bluetooth
-  remote: {
-    name: "Remote", glyph: I.trackpad, needs: () => !!navigator.bluetooth, dock: false, // five would not fit a narrow phone's dock
-    open() { steerDesk(); },
-  },
+  // the phone as the desk's trackpad, over Bluetooth (remote.js)
+  ...modules("remote"),
   // the phone as the clicker of a deck on the desk: over Bluetooth where the browser has it, else over the WiFi
   slides: {
     name: "Slides", glyph: I.slides, dock: false,
@@ -1007,314 +958,10 @@ function giveWifi() {
   ssid.focus();
 }
 
-// the phone as a trackpad for the desk on an HDMI screen, over Bluetooth (desk-bluetooth's "steer"):
-// drag moves, a quick tap clicks, two fingers scroll. A move is sent without an answer; while one is
-// on its way the next ones add up, so the phone sends as fast as the link takes and no faster. A
-// click keeps its place among the moves. (Dragging a window from here: to do, see desk's TODO.md.)
-// EXPERIMENT: the desk takes this from any phone near it for now, as the WiFi.
-const BT_STEER = "d35c0004-5e5a-4d3e-9b1f-6c0de5c0de01";
-const BT_KEYBOARD = "d35c0007-5e5a-4d3e-9b1f-6c0de5c0de01"; // {"o": true} while a field on the screen has the cursor
-// the desk picked for the trackpad stays picked while the companion runs: back on the Remote, the phone
-// joins it again by itself, with no Bluetooth list (Android drops the link when the companion is left)
-let device = null, steer = null, steerSeal = null;
-// The link to the picked desk, for the Remote and Slides alike: connected, its values found, a session opened, each
-// step in its time; one at a time, so two screens never open two sessions at once (the desk has one session value:
-// the second's answer could be read by the first). Every call opens a new session, also on a link still up: when the
-// desk's Bluetooth service restarted (an install, 4 Dec at 14:29), the radio link stays and the old session is gone,
-// and the phone, writing without answers, can't tell. Nothing is sent meanwhile (steer is null). say(text): the step.
-let linking = null;
-function bleLink(say) {
-  if (linking) return linking;
-  steer = steerSeal = null;
-  const name = device.name || "the desk";
-  linking = (async () => {
-    try {
-      say("connecting to " + name);
-      const server = await within(device.gatt.connect(), 15000, "connecting to " + name);
-      say("finding " + name + "'s trackpad (this can take 20 s)");
-      const service = await within(server.getPrimaryService(BT_SERVICE), 30000, "finding " + name + "'s trackpad");
-      const [s, slide] = await within(Promise.all([service.getCharacteristic(BT_STEER), service.getCharacteristic(BT_SLIDE)]), 10000, "finding the trackpad's values");
-      say("opening the secure session");
-      const seal = await bleSealer(service); // after the values: Android's Bluetooth takes one write or read at a time
-      // the keyboard's value, after the session (one operation at a time); a board from before it has none
-      const keyboard = await within(service.getCharacteristic(BT_KEYBOARD), 10000, "finding the keyboard's value").catch(() => null);
-      steer = s; steerSeal = seal;
-      return { steer: s, slide, seal, keyboard };
-    } catch (e) {
-      if (device) { // a step that hung may still be holding Android's one operation at a time; the screen says why,
-        device.ongattserverdisconnected = null; // not a "Disconnected" that would arrive just after
-        device.gatt.disconnect();
-      }
-      throw e;
-    } finally { linking = null; }
-  })();
-  return linking;
-}
-// what a failed link says: the step that failed, and what to do
-const linkFailed = e => e.name === "NotFoundError" ? "No desk picked."
-  : "Not connected: " + (e.message || e) + ". Tap Connect again; if it fails twice, turn the phone's Bluetooth off and on.";
-function steerDesk(slot) {
-  const said = text("div", "m-muted", "Tap Connect and pick the desk. Its screen shows the pointer.");
-  const pace = text("div", "m-muted", ""); // how many sends a second the link takes: the lag, felt
-  const stop = () => { device?.gatt.disconnect(); steer = null; };
-  const pad = trackpad(t => bleWrite(steer, steerSeal, t), () => !!steer,
-    e => { said.textContent = "Bluetooth: " + e.message; stop(); go.disabled = false; }, undefined, !slot);  // the keyboard on the Remote, not in Slides
-  const rate = setInterval(() => { pace.textContent = steer ? pad.rate() + " sends a second" : ""; }, 1000);
-  // the desk's keyboard value, heard while this screen is open only: the link stays up after it, and a field taking the
-  // cursor on the screen would raise a keyboard no longer on the page (review of 13 Dec)
-  let heard = null, gone = false;
-  const join = async () => {
-    go.disabled = true;
-    device.ongattserverdisconnected = () => { steer = null; go.disabled = false; said.textContent = "Disconnected. Tap Connect again."; }; // this screen's, not a closed one's
-    const it = await bleLink(t => { said.textContent = t; }); // a new session each time, on a link still up too
-    if (gone) return; // this screen was left while the link was made
-    if (it.keyboard && !slot) {  // a field on the screen takes the cursor: this phone's keyboard comes up
-      const open = v => pad.keyboard(!!JSON.parse(new TextDecoder().decode(v)).o);
-      heard = it.keyboard;
-      heard.oncharacteristicvaluechanged = e => open(e.target.value);
-      await within(it.keyboard.startNotifications(), 10000, "listening to the keyboard");
-      open(await it.keyboard.readValue());
-    }
-    said.textContent = "Connected to " + (device.name || "the desk") + ". Drag to move, tap to click, two fingers to scroll.";
-  };
-  const rejoin = () => { if (device && !document.hidden) join().catch(e => { stop(); go.disabled = false; said.textContent = linkFailed(e); }); };
-  document.addEventListener("visibilitychange", rejoin);
-  teardown = () => {
-    gone = true;
-    clearInterval(rate);
-    document.removeEventListener("visibilitychange", rejoin);
-    if (heard) heard.oncharacteristicvaluechanged = null;
-    pad.close();
-  };
-  const go = Object.assign(text("button", "m-btn primary", "CONNECT"), { type: "button" });
-  go.onclick = async () => {
-    go.disabled = true;
-    try {
-      if (device) try { return await join(); } catch (e) { // the desk picked before, if it still answers; if not, the
-        stop(); device = null; go.disabled = false;         // list on the next tap (this one may be too old by now to open it)
-        return void (said.textContent = linkFailed(e).replace("Tap Connect again", "Tap Connect to pick it again"));
-      }
-      const picked = await navigator.bluetooth.requestDevice({ filters: [{ services: [BT_SERVICE] }] });
-      if (picked !== device) { stop(); device = picked; }
-      await join();
-    } catch (e) {
-      said.textContent = linkFailed(e);
-      stop(); go.disabled = false;
-    }
-  };
-  if (slot) slot.replaceChildren(go, pad.box, said, pace);
-  else { const form = el("div", "m-pad"); form.append(go, pad.box, said, pace); body.replaceChildren(form); }
-  rejoin();
-}
-
-const bytes = t => new TextEncoder().encode(t).length;
-// The phone's keyboard for the screen (Gab, 4 Dec 2026: "You need first to click on an input in order to get the
-// keyboard coming. It was as simple as that."). When a field on the desk has the cursor, the board says so and this
-// phone's own keyboard comes up; what is typed goes to that field as it is typed: "w <text>" for what was added,
-// "x backspace" for each character taken away, "x enter" for Enter. A web page can raise the keyboard only through a
-// field of its own, so the keyboard types into an unseen one (tried on a Pixel 7: it rises by itself even 6 s after a
-// touch on the pad). Autocorrect is off there, so the keyboard mostly hands over plain letters; when it rewrites a
-// word anyway, what changed is sent as Backspaces and the new letters. The field always keeps one space ahead of the
-// cursor, so a Backspace on an empty field still reaches the desk.
-function keyboard(press) {
-  const ghost = Object.assign(el("input", "m-ghost"), { autocomplete: "off", autocapitalize: "off", spellcheck: false, ariaHidden: "true", tabIndex: -1 });
-  ghost.setAttribute("autocorrect", "off");
-  const START = " ";
-  let before = START, composing = false;
-  const restart = () => { ghost.value = before = START; };
-  const send = text => {
-    let piece = "";
-    for (const c of text) {  // in pieces that fit a write, never inside a character (an accent, an emoji)
-      if (bytes(piece + c) > 100) { press("w " + piece); piece = ""; }
-      piece += c;
-    }
-    if (piece) press("w " + piece);
-  };
-  ghost.addEventListener("compositionstart", () => { composing = true; });
-  ghost.addEventListener("compositionend", () => { composing = false; });
-  ghost.addEventListener("input", () => {
-    const was = [...before], now = [...ghost.value];
-    let same = 0;
-    while (same < was.length && same < now.length && was[same] === now[same]) same++;
-    for (let i = same; i < was.length; i++) press("x backspace");
-    send(now.slice(same).join("").replace(/[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+/g, " "));
-    before = ghost.value;
-    if (!ghost.value || (!composing && ghost.value.length > 200)) restart();  // nothing being written: start afresh
-  });
-  ghost.addEventListener("keydown", e => {
-    if (e.key !== "Enter") return;
-    e.preventDefault();
-    press("x enter");
-    restart();
-  });
-  // the keyboard lies over the pad instead of pushing the screen up (Gab, 4 Dec: "see if the keyboard can open on top of
-  // the trackpad"): Chrome's VirtualKeyboard API, on only while this keyboard is up, so the companion's other screens
-  // keep theirs as they are. The unseen field sits at the top of the screen, so nothing scrolls to show it.
-  const over = on => { if ("virtualKeyboard" in navigator) navigator.virtualKeyboard.overlaysContent = on; };
-  ghost.addEventListener("blur", () => over(false));
-  const show = open => {
-    if (open) { if (!ghost.isConnected) return; over(true); restart(); ghost.focus({ preventScroll: true }); }
-    else ghost.blur();
-  };
-  return { ghost, show };
-}
-
-// The pad itself, for the Remote and for the Slides remote: write sends lines of text over the link,
-// ready says whether there is one, fail is told when a send fails. Answers { box, rate }.
-function trackpad(write, ready, fail, height = "52vh", typing = false) {
-  let busy = false, dx = 0, dy = 0, ty = 0, lines = [], sent = 0;
-  const pad = el("div");
-  pad.style.cssText = `height:${height};margin:12px 0;border:1px solid var(--muted,#555);border-radius:12px;touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none`;
-  const buttons = el("div", "m-row"), left = text("button", "m-btn", "LEFT"), right = text("button", "m-btn", "RIGHT");
-  const snap = text("button", "m-btn", "SNAP");
-  left.style.flex = right.style.flex = snap.style.flex = "1";
-  buttons.append(left, snap, right);
-  // SNAP (Gab, 4 Dec): the pad becomes the screen in four. Draw on it: one square snaps the window last clicked to that
-  // quarter, two squares up and down to that half, a diagonal to the whole screen; the desk moves it at once, nothing
-  // dragged. Two squares side by side do nothing (not yet). SNAP lets go once a window is snapped, or on a second tap.
-  const SNAPS = ["tl", "tr", "bl", "br"];
-  const grid = el("div");
-  grid.style.cssText = "position:absolute;inset:0;display:none;grid-template:1fr 1fr/1fr 1fr;pointer-events:none";
-  const cells = SNAPS.map(() => {
-    const c = el("div");
-    c.style.cssText = "border:1px dashed var(--muted,#555)";
-    grid.append(c);
-    return c;
-  });
-  pad.style.position = "relative";
-  pad.append(grid);
-  let armed = false, drawn = [];
-  const light = () => cells.forEach((c, i) => { c.style.background = drawn.includes(i) ? "var(--hair)" : ""; });
-  const arm = on => {
-    armed = on; drawn = [];
-    snap.classList.toggle("primary", on);
-    grid.style.display = on ? "grid" : "none";
-    light();
-  };
-  snap.onclick = () => arm(!armed);
-  const cellAt = p => {
-    const r = pad.getBoundingClientRect();
-    return (p.y - r.top < r.height / 2 ? 0 : 2) + (p.x - r.left < r.width / 2 ? 0 : 1);
-  };
-  const draw = p => { const c = cellAt(p); if (drawn[drawn.length - 1] !== c) { drawn.push(c); light(); } };
-  // what was drawn: one square a quarter; first and last squares one above the other a half; opposite corners the whole
-  // screen; side by side nothing
-  const where = () => {
-    const a = drawn[0], b = drawn[drawn.length - 1];
-    if (new Set(drawn).size === 1) return "snap-" + SNAPS[a];
-    if (a === b) return null;
-    if (a % 2 === b % 2) return a % 2 ? "snap-right" : "snap-left";
-    return (a < 2) !== (b < 2) ? "snap-max" : null;
-  };
-  const pump = async () => {
-    if (busy || !ready()) return;
-    busy = true;
-    try {
-      while (dx || dy || Math.round(ty) || lines.length) {
-        // one Bluetooth write holds a few hundred bytes at most: lines go in as many as fit, the rest in the next one
-        const out = [];
-        for (let size = 0; lines.length && (!out.length || size + bytes(lines[0]) < 180);) { size += bytes(lines[0]) + 1; out.push(lines.shift()); }
-        if (dx || dy) out.push(`m ${dx} ${dy}`);
-        const n = Math.round(ty);
-        if (n) { out.push(`t ${n}`); ty -= n; }
-        dx = dy = 0;
-        await write(out.join("\n"));
-        sent++;
-      }
-    } catch (e) { fail(e); }
-    finally { busy = false; }
-  };
-  // screen pixels for one pixel of the pad; quicker strokes go further. 1.7 felt right at 1080p; the
-  // kiosk is at 720p now, where a pixel is 1.5 times more of the screen
-  const SPEED = 1.15;
-  // a click goes after the moves made before it
-  const press = line => { if (dx || dy) { lines.push(`m ${dx} ${dy}`); dx = dy = 0; } lines.push(line); pump(); };
-  let last = null, travel = 0, at = 0, two = false, scrolling = false;
-  // two fingers scroll through the board's touchpad ("t+", "t dy", "t-"): a wheel notch jumps 120 px under cog, a
-  // touchpad's scroll comes in small steps, so the list follows the fingers (4 Dec). Touchpad units for one pixel of the
-  // pad (a unit is about 1.8 px on the desk), the sign so the content follows the fingers.
-  const SCROLL = 1.5;
-  const endScroll = () => {
-    if (!scrolling) return;
-    scrolling = false;
-    const n = Math.round(ty);
-    ty = 0;
-    if (n) lines.push(`t ${n}`);
-    press("t-");
-  };
-  // the pad's own fingers only (targetTouches): a thumb holding LEFT is not a second finger, so it doesn't scroll
-  const point = e => ({ x: e.targetTouches[0].clientX, y: e.targetTouches[0].clientY });
-  pad.addEventListener("touchstart", e => {
-    e.preventDefault();
-    if (armed) { if (e.targetTouches.length === 1) { drawn = []; draw(point(e)); } return; }
-    if (e.targetTouches.length > 1) { two = true; if (!scrolling) { scrolling = true; ty = 0; press("t+"); } }
-    if (e.targetTouches.length === 1) { two = false; travel = 0; at = Date.now(); }
-    last = point(e);
-  }, { passive: false });
-  pad.addEventListener("touchmove", e => {
-    e.preventDefault();
-    if (armed) { draw(point(e)); return; }
-    if (!last) return;
-    const p = point(e), mx = p.x - last.x, my = p.y - last.y;
-    last = p;
-    travel += Math.abs(mx) + Math.abs(my);
-    if (e.targetTouches.length > 1) {
-      ty -= my * SCROLL;
-    } else {
-      const k = SPEED * (1 + Math.min(1.5, Math.hypot(mx, my) / 20));
-      dx += Math.round(mx * k); dy += Math.round(my * k);
-    }
-    pump();
-  }, { passive: false });
-  pad.addEventListener("touchend", e => {
-    e.preventDefault();
-    if (armed) {
-      if (e.targetTouches.length || !drawn.length) return;
-      const key = where();
-      if (key) { press("k " + key); arm(false); } else { drawn = []; light(); }
-      return;
-    }
-    if (e.targetTouches.length < 2) endScroll();
-    if (e.targetTouches.length) { last = point(e); return; }
-    if (!two && !held && travel < 10 && Date.now() - at < 250) press("c l");
-    last = null;
-  }, { passive: false });
-  // LEFT is the button itself: held, it holds the desk's left button, so moving on the pad meanwhile drags (a window by
-  // its title bar to a side or a corner snaps it, as with a mouse); a quick tap is a click. Kept down at least 50 ms:
-  // cage drops a press released at once (as "c l" on the board).
-  let held = 0;
-  const lift = () => {
-    if (!held) return;
-    const wait = Math.max(0, 50 - (Date.now() - held));
-    held = 0;
-    setTimeout(() => press("u l"), wait);
-  };
-  left.addEventListener("pointerdown", e => { e.preventDefault(); if (!held) { held = Date.now(); press("d l"); } });
-  left.addEventListener("pointerup", lift);
-  left.addEventListener("pointercancel", lift);
-  left.addEventListener("contextmenu", e => e.preventDefault()); // a long hold must not open the phone's own menu
-  left.style.touchAction = "none";
-  // leaving the Remote (another screen, the phone locked, the app closed) lets go, or the desk's button stays down
-  const letGo = () => { lift(); endScroll(); };
-  const away = () => { if (document.hidden) letGo(); };
-  document.addEventListener("visibilitychange", away);
-  addEventListener("pagehide", letGo);
-  right.onclick = () => press("c r");
-  const box = el("div");
-  box.append(pad, buttons);
-  const keys = typing ? keyboard(press) : null;
-  if (keys) box.append(keys.ghost);
-  // the pad gone (another screen): it lets go, its keyboard goes, and its listeners go with it (review of 13 Dec: each
-  // pad opened left two behind, and going to another screen let go of nothing)
-  const close = () => { letGo(); keys?.show(false); document.removeEventListener("visibilitychange", away); removeEventListener("pagehide", letGo); };
-  return { box, close, keyboard: open => keys?.show(open), rate: () => { const n = sent; sent = 0; return n; } };
-}
-
 // One deck, presented: which slide shows is the desk's (it keeps it for every screen); the phone sends
 // words ("next", "prev", "black", "full", "end", "open <deck>") and shows what the desk says back: the slide's notes
 // and the next one's picture. Over Bluetooth the words ride on the trackpad's value ("p next") and the
 // desk tells each change on its own value (slide); without Bluetooth, the same over the WiFi.
-const BT_SLIDE = "d35c0005-5e5a-4d3e-9b1f-6c0de5c0de01";
 let shown = null; // the slide on show as this phone last heard it ({d, i, n, b, f}): Slides opens on its deck
 let talk = null;  // { deck, at }: when the talk on show began, for the clock, kept across visits to this screen
 function present(deck, slot) {
@@ -1415,17 +1062,17 @@ function present(deck, slot) {
   const read = v => JSON.parse(new TextDecoder().decode(v));
   // Bluetooth: the desk picked for the Remote, or picked here; the slide read once, then each change told
   const join = async pick => {
-    if (pick || !device) { const d = await navigator.bluetooth.requestDevice({ filters: [{ services: [BT_SERVICE] }] }); if (d !== device) { device?.gatt.disconnect(); device = d; } }
+    if (pick || !bt.device) await pickDesk();
     const it = await bleLink(t => { said.textContent = t; }); // the Remote's link, the same steps and time limits
     it.slide.oncharacteristicvaluechanged = e => got(read(e.target.value));
     await within(it.slide.startNotifications(), 10000, "listening to the slides");
     ble = it;
-    device.ongattserverdisconnected = () => { ble = null; steer = null; said.textContent = "Bluetooth dropped. Tap Connect, or stay on the WiFi."; draw(); };
+    bt.device.ongattserverdisconnected = () => { ble = null; bt.steer = null; said.textContent = "Bluetooth dropped. Tap Connect, or stay on the WiFi."; draw(); };
     got(read(await within(it.slide.readValue(), 10000, "reading the slide on show")));
     said.textContent = "";
   };
   link.onclick = () => join(true).catch(e => { said.textContent = linkFailed(e); });
-  const rejoin = () => { if (device && !ble && !document.hidden) join(false).catch(e => { said.textContent = linkFailed(e); }); };
+  const rejoin = () => { if (bt.device && !ble && !document.hidden) join(false).catch(e => { said.textContent = linkFailed(e); }); };
   document.addEventListener("visibilitychange", rejoin);
   // the WiFi, while Bluetooth isn't there: wait for the next change, as the desk's own screens do
   (async () => {
@@ -1478,7 +1125,7 @@ function slidesScreen(draw) {
     slot.classList.remove("presenting");
     toPad.classList.toggle("primary", slidesTab === "pad");
     toSlides.classList.toggle("primary", slidesTab === "slides");
-    if (slidesTab === "pad") steerDesk(slot); else draw(slot);
+    if (slidesTab === "pad") APPS.remote.pad(slot); else draw(slot);
   };
   toPad.onclick = () => { slidesTab = "pad"; show(); };
   toSlides.onclick = () => { slidesTab = "slides"; show(); };
