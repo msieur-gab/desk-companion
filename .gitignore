@@ -1,0 +1,2 @@
+# the Netlify test site this folder deploys to: machine state, not the companion
+.netlify/
