@@ -36,8 +36,8 @@
 /* light paper (default lives in :root above) */
 
 [data-theme="paper"]    { --bg:#ffffff; --fg:#161616; --accent:#161616; } /* :root's, named, so its swatch shows it */
-[data-theme="ink"]      { --bg:#0d0d0d; --fg:#e8e8e8; --accent:#e8e8e8; }
-[data-theme="phosphor"] { --bg:#001a0d; --fg:#3bff88; --accent:#3bff88; }
-[data-theme="amber"]    { --bg:#0c0900; --fg:#ffb000; --accent:#ffb000; }
+[data-theme="ink"]      { --bg:#000000; --fg:#e8e8e8; --accent:#e8e8e8; }
+[data-theme="phosphor"] { --bg:#000000; --fg:#3bff88; --accent:#3bff88; }
+[data-theme="amber"]    { --bg:#000000; --fg:#ffb000; --accent:#ffb000; }
 [data-theme="blue"]     { --bg:#f6f8fc; --fg:#0c2340; --accent:#2f6fb0; }
 [data-theme="slate"]    { --bg:#14181d; --fg:#cfd6dd; --accent:#6aa6ff; }
